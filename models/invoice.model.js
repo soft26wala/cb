@@ -9,13 +9,28 @@ class InvoiceModel {
     } catch (e) {}
   }
 
-  static async generateInvoiceFromOrder(orderId, { invoiceDate, createdBy } = {}) {
+  static async generateInvoiceFromOrder(orderId, optionsOrDate = null) {
     await this.initTable();
     const orderRes = await db.query(`SELECT * FROM orders WHERE order_id = $1`, [orderId]);
     if (!orderRes.rows[0]) throw new Error('Order not found');
     const order = orderRes.rows[0];
 
-    const targetDate = invoiceDate ? new Date(invoiceDate) : new Date();
+    let invoiceDate = optionsOrDate;
+    if (optionsOrDate && typeof optionsOrDate === 'object') {
+      invoiceDate = optionsOrDate.invoiceDate || optionsOrDate.date || optionsOrDate.invoice_date;
+    }
+    let targetDate;
+    if (invoiceDate) {
+      const match = String(invoiceDate).match(/^(\d{4})-(\d{2})-(\d{2})/);
+      if (match) {
+        targetDate = new Date(Date.UTC(parseInt(match[1], 10), parseInt(match[2], 10) - 1, parseInt(match[3], 10), 12, 0, 0));
+      } else {
+        targetDate = new Date(invoiceDate);
+      }
+    }
+    if (!targetDate || isNaN(targetDate.getTime())) {
+      targetDate = new Date();
+    }
     const year = targetDate.getFullYear();
     const isCash = Boolean((order.payment_type || '').toLowerCase().includes('cash'));
     const isTaxOff = Number(order.gst_amount || 0) === 0;
@@ -25,16 +40,32 @@ class InvoiceModel {
     const existingRes = await db.query(`SELECT * FROM invoice WHERE order_id = $1`, [orderId]);
     let inv = existingRes.rows[0];
 
-    let invNumber = inv ? inv.invoice_number : null;
-    if (!invNumber) {
-      const existingRes = await db.query(
+    const paidAmount = parseFloat(order.paid_amount || 0);
+    const creditAmount = parseFloat(order.credit_amount || (order.total_amount - paidAmount));
+    const paymentStatus = creditAmount <= 0 ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Unpaid';
+
+    if (inv) {
+      // Keep existing invoice number intact - never change an issued invoice number!
+      const updateRes = await db.query(
+        `UPDATE invoice 
+         SET paid_amount = $1, remaining_amount = $2, payment_status = $3, status = 'Issued', 
+             created_at = $4, invoice_date = $4, updated_at = CURRENT_TIMESTAMP
+         WHERE invoice_id = $5
+         RETURNING *`,
+        [paidAmount, creditAmount, paymentStatus, targetDate, inv.invoice_id]
+      );
+      return updateRes.rows[0];
+    } else {
+      // Calculate next sequence number for this prefix & year
+      const prefixPattern = `${targetPrefix}${year}-%`;
+      const numRes = await db.query(
         `SELECT invoice_number FROM invoice WHERE invoice_number LIKE $1`,
-        [`${targetPrefix}${year}-%`]
+        [prefixPattern]
       );
 
       let maxSeq = 0;
       const regex = new RegExp(`^${targetPrefix}${year}-(\\d+)$`);
-      for (const row of existingRes.rows) {
+      for (const row of numRes.rows) {
         const match = (row.invoice_number || '').match(regex);
         if (match) {
           const num = parseInt(match[1], 10);
@@ -47,46 +78,42 @@ class InvoiceModel {
       let candidateSeq = Math.max(maxSeq + 1, 1);
       let candidateNumber = `${targetPrefix}${year}-${candidateSeq.toString().padStart(4, '0')}`;
 
-      while (true) {
-        const check = await db.query(
-          `SELECT 1 FROM invoice WHERE invoice_number = $1 LIMIT 1`,
-          [candidateNumber]
-        );
-        if (check.rows.length === 0) {
-          break;
+      // Insert with collision detection and auto-retry to guarantee 100% collision-free save
+      let insertedRow = null;
+      let attempts = 0;
+      while (!insertedRow && attempts < 25) {
+        try {
+          // Double check existence
+          const check = await db.query(`SELECT 1 FROM invoice WHERE invoice_number = $1 LIMIT 1`, [candidateNumber]);
+          if (check.rows.length > 0) {
+            candidateSeq++;
+            candidateNumber = `${targetPrefix}${year}-${candidateSeq.toString().padStart(4, '0')}`;
+            attempts++;
+            continue;
+          }
+
+          const insertRes = await db.query(
+            `INSERT INTO invoice (
+               order_id, user_id, invoice_number, paid_amount, remaining_amount, 
+               payment_status, status, delivery_charge, discount_amount, created_at, invoice_date
+             )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+             RETURNING *`,
+            [orderId, order.user_id, candidateNumber, paidAmount, creditAmount, paymentStatus, 'Issued', parseFloat(order.delivery_charge || 0), parseFloat(order.discount_amount || 0), targetDate]
+          );
+          insertedRow = insertRes.rows[0];
+        } catch (insertErr) {
+          if (insertErr.code === '23505') {
+            candidateSeq++;
+            candidateNumber = `${targetPrefix}${year}-${candidateSeq.toString().padStart(4, '0')}`;
+            attempts++;
+          } else {
+            throw insertErr;
+          }
         }
-        candidateSeq++;
-        candidateNumber = `${targetPrefix}${year}-${candidateSeq.toString().padStart(4, '0')}`;
       }
 
-      invNumber = candidateNumber;
-    }
-
-    const paidAmount = parseFloat(order.paid_amount || 0);
-    const creditAmount = parseFloat(order.credit_amount || (order.total_amount - paidAmount));
-    const paymentStatus = creditAmount <= 0 ? 'Paid' : paidAmount > 0 ? 'Partial' : 'Unpaid';
-
-    if (inv) {
-      const updateRes = await db.query(
-        `UPDATE invoice 
-         SET invoice_number = $1, paid_amount = $2, remaining_amount = $3, payment_status = $4, status = 'Issued', 
-             created_at = $5, invoice_date = $5, updated_at = CURRENT_TIMESTAMP
-         WHERE invoice_id = $6
-         RETURNING *`,
-        [invNumber, paidAmount, creditAmount, paymentStatus, targetDate, inv.invoice_id]
-      );
-      return updateRes.rows[0];
-    } else {
-      const insertRes = await db.query(
-        `INSERT INTO invoice (
-           order_id, user_id, invoice_number, paid_amount, remaining_amount, 
-           payment_status, status, delivery_charge, discount_amount, created_at, invoice_date
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
-         RETURNING *`,
-        [orderId, order.user_id, invNumber, paidAmount, creditAmount, paymentStatus, 'Issued', parseFloat(order.delivery_charge || 0), parseFloat(order.discount_amount || 0), targetDate]
-      );
-      return insertRes.rows[0];
+      return insertedRow;
     }
   }
 
@@ -163,54 +190,7 @@ class InvoiceModel {
     return inv;
   }
 
-  static async fixLegacyInvoiceNumbers() {
-    try {
-      const res = await db.query(`
-        SELECT i.invoice_id, i.order_id, i.invoice_number, i.created_at, o.payment_type, o.gst_amount
-        FROM invoice i
-        LEFT JOIN orders o ON i.order_id = o.order_id
-        ORDER BY COALESCE(i.created_at, o.created_at) ASC
-      `);
-      const rows = res.rows || [];
-      let taxSeq = 1;
-      let cashSeq = 1;
-
-      for (let i = 0; i < rows.length; i++) {
-        const row = rows[i];
-        const year = new Date(row.created_at || Date.now()).getFullYear();
-        const isCash = Boolean((row.payment_type || '').toLowerCase().includes('cash'));
-        const isTaxOff = row.gst_amount !== undefined && Number(row.gst_amount) === 0;
-        const isCashMemo = (isCash && isTaxOff) || (row.invoice_number && row.invoice_number.startsWith('CSH-'));
-
-        if (isCashMemo && row.order_id) {
-          await db.query(
-            `UPDATE orders SET payment_type = 'Cash', gst_amount = 0.00, pst_amount = 0.00, total_amount = subtotal - COALESCE(discount_amount, 0) + COALESCE(delivery_charge, 0) WHERE order_id = $1 AND (payment_type != 'Cash' OR gst_amount > 0)`,
-            [row.order_id]
-          );
-        }
-
-        let targetSeqNum = '';
-        if (isCashMemo) {
-          targetSeqNum = `CSH-${year}-${String(cashSeq).padStart(4, '0')}`;
-          cashSeq++;
-        } else {
-          targetSeqNum = `INV-${year}-${String(taxSeq).padStart(4, '0')}`;
-          taxSeq++;
-        }
-
-        if (row.invoice_number !== targetSeqNum) {
-          await db.query(`UPDATE invoice SET invoice_number = $1 WHERE invoice_id = $2`, [targetSeqNum, row.invoice_id]);
-        }
-      }
-    } catch (e) {
-      console.warn('CRA sequential number migration warning:', e.message);
-    }
-  }
-
   static async findAll({ userId, paymentStatus, limit = 50, offset = 0 }) {
-    // Run legacy number migration once to ensure all database rows comply with CRA sequential rules (INV-2026-0001, INV-2026-0002...)
-    await this.fixLegacyInvoiceNumbers();
-
     let query = `
       SELECT i.*, COALESCE(NULLIF(o.company_name, ''), u.company_name, NULLIF(o.custom_client_name, ''), u.name, 'Valued Company') as company_name,
              COALESCE(NULLIF(o.company_name, ''), u.company_name, NULLIF(o.custom_client_name, ''), u.name, 'Valued Company') as customer_name, 
@@ -242,26 +222,8 @@ class InvoiceModel {
     let invoices = result.rows || [];
 
     const credentials = await CompanyCredentialsModel.getCredentials();
-
-    // Format all invoices in strict CRA sequential order (INV-YYYY-0001, INV-YYYY-0002, INV-YYYY-0003...)
-    // Sort chronologically ascending to assign 0001 to earliest invoice
-    const sortedInvoices = [...invoices].sort((a, b) => new Date(a.created_at || 0) - new Date(b.created_at || 0));
-    
-    const seqMap = {};
-    let seqCounter = 1;
-    sortedInvoices.forEach((inv) => {
-      const year = new Date(inv.created_at || Date.now()).getFullYear();
-      const seqStr = `INV-${year}-${String(seqCounter).padStart(4, '0')}`;
-      seqMap[inv.invoice_id || inv.order_id || inv.order_number] = seqStr;
-      seqCounter++;
-    });
-
     invoices = invoices.map((inv) => {
       inv.company_credentials = credentials;
-      const key = inv.invoice_id || inv.order_id || inv.order_number;
-      if (seqMap[key]) {
-        inv.invoice_number = seqMap[key];
-      }
       return inv;
     });
 

@@ -858,29 +858,21 @@ class OrderModel {
       }
     }
 
-    // Update invoice
+    // Update invoice - keep existing invoice_number intact!
     const paymentStatus = creditAmount === 0 ? 'Paid' : finalPaidAmount > 0 ? 'Partial' : 'Unpaid';
-    const targetPrefix = isTaxOff ? 'CSH-' : 'INV-';
+    await queryRunner.query(
+      `UPDATE invoice 
+       SET user_id = $1, paid_amount = $2, remaining_amount = $3, payment_status = $4, delivery_charge = $5, discount_amount = $6, updated_at = CURRENT_TIMESTAMP 
+       WHERE order_id = $7`,
+      [targetUserId, finalPaidAmount.toFixed(2), creditAmount.toFixed(2), paymentStatus, deliveryCharge.toFixed(2), discountAmount.toFixed(2), orderId]
+    );
 
-    let updatedInvoiceNumber = orderPayload.invoice_number || orderPayload.invoiceNumber;
-    if (!updatedInvoiceNumber) {
-      const existingInvNumber = existingOrder.invoice_number || existingOrder.order_number || '';
-      if (existingInvNumber.includes('-')) {
-        const seqPart = existingInvNumber.split('-').slice(1).join('-');
-        updatedInvoiceNumber = `${targetPrefix}${seqPart}`;
-      }
-    }
-
-    if (updatedInvoiceNumber) {
-      await queryRunner.query(
-        `UPDATE invoice SET user_id = $1, paid_amount = $2, remaining_amount = $3, payment_status = $4, delivery_charge = $5, discount_amount = $6, invoice_number = $7 WHERE order_id = $8`,
-        [targetUserId, finalPaidAmount.toFixed(2), creditAmount.toFixed(2), paymentStatus, deliveryCharge.toFixed(2), discountAmount.toFixed(2), updatedInvoiceNumber, orderId]
-      );
-    } else {
-      await queryRunner.query(
-        `UPDATE invoice SET user_id = $1, paid_amount = $2, remaining_amount = $3, payment_status = $4, delivery_charge = $5, discount_amount = $6 WHERE order_id = $7`,
-        [targetUserId, finalPaidAmount.toFixed(2), creditAmount.toFixed(2), paymentStatus, deliveryCharge.toFixed(2), discountAmount.toFixed(2), orderId]
-      );
+    // Also update terms_conditions if provided
+    const providedTerms = orderPayload.terms_conditions !== undefined ? orderPayload.terms_conditions : (orderPayload.terms_and_conditions !== undefined ? orderPayload.terms_and_conditions : orderPayload.terms);
+    if (providedTerms !== undefined) {
+      const tcText = String(providedTerms || '').trim();
+      await queryRunner.query(`UPDATE orders SET terms_conditions = $1, updated_at = CURRENT_TIMESTAMP WHERE order_id = $2`, [tcText, orderId]);
+      await queryRunner.query(`UPDATE invoice SET terms_conditions = $1, updated_at = CURRENT_TIMESTAMP WHERE order_id = $2`, [tcText, orderId]);
     }
 
     return await this.findById(orderId, queryRunner);
@@ -1300,6 +1292,39 @@ class OrderModel {
       }
     }
     return payment;
+  }
+
+  static async updateTermsConditions(targetId, termsConditions) {
+    const textVal = String(termsConditions || '').trim();
+    try {
+      await db.query(`ALTER TABLE invoice ADD COLUMN IF NOT EXISTS terms_conditions TEXT;`);
+      await db.query(`ALTER TABLE orders ADD COLUMN IF NOT EXISTS terms_conditions TEXT;`);
+    } catch (e) {}
+
+    await db.query(
+      `UPDATE orders 
+       SET terms_conditions = $1, updated_at = CURRENT_TIMESTAMP 
+       WHERE order_id::text = $2 OR order_number = $2`,
+      [textVal, String(targetId)]
+    );
+
+    const invRes = await db.query(
+      `UPDATE invoice 
+       SET terms_conditions = $1, updated_at = CURRENT_TIMESTAMP 
+       WHERE invoice_id::text = $2 OR order_id::text = $2 OR invoice_number = $2 
+       RETURNING *`,
+      [textVal, String(targetId)]
+    );
+
+    let result = invRes.rows[0];
+    if (!result) {
+      const check = await db.query(`SELECT * FROM invoice WHERE order_id::text = $1 LIMIT 1`, [String(targetId)]);
+      if (check.rows[0]) {
+        result = check.rows[0];
+      }
+    }
+
+    return result || { success: true, terms_conditions: textVal };
   }
 
   static async delete(id) {

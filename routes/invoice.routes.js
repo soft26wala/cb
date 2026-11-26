@@ -16,6 +16,9 @@ router.get('/:id', verifyToken, OrderController.getInvoiceByOrderId);
 router.post('/date', verifyToken, OrderController.updateInvoiceDate);
 router.put('/date', verifyToken, OrderController.updateInvoiceDate);
 router.put('/:id/date', verifyToken, OrderController.updateInvoiceDate);
+router.post('/terms', verifyToken, OrderController.updateTermsConditions);
+router.put('/terms', verifyToken, OrderController.updateTermsConditions);
+router.put('/:id/terms', verifyToken, OrderController.updateTermsConditions);
 
 
 // Revert / Delete invoice routes

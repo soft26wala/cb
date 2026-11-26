@@ -33,6 +33,8 @@ router.put('/:id/shipping-date', verifyToken, OrderController.updateShippingDate
 router.put('/:id/delivery-date', verifyToken, OrderController.updateShippingDate);
 router.put('/:id/invoice-date', verifyToken, OrderController.updateInvoiceDate);
 router.put('/:id/order-date', verifyToken, OrderController.updateInvoiceDate);
+router.put('/:id/terms', verifyToken, OrderController.updateTermsConditions);
+router.put('/:id/terms-conditions', verifyToken, OrderController.updateTermsConditions);
 
 router.post(
   '/:id/payment',

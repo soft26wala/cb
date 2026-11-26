@@ -357,6 +357,29 @@ class OrderController {
     }
   }
 
+  static async updateTermsConditions(req, res, next) {
+    try {
+      const { id } = req.params;
+      const targetId = id || req.body?.invoice_id || req.body?.order_id || req.body?.invoice_number;
+      const termsConditions = req.body?.terms_conditions !== undefined ? req.body.terms_conditions : (req.body?.terms_and_conditions !== undefined ? req.body.terms_and_conditions : req.body?.terms);
+
+      const updated = await OrderModel.updateTermsConditions(targetId, termsConditions);
+
+      await recordHistory({
+        userId: req.user ? req.user.id : null,
+        action: 'UPDATE',
+        tableName: 'invoice',
+        recordId: targetId,
+        newData: { terms_conditions: termsConditions },
+        ipAddress: req.ip,
+      }).catch(() => {});
+
+      return successResponse(res, 'Terms & Conditions updated successfully', updated);
+    } catch (error) {
+      next(error);
+    }
+  }
+
   static async deletePayment(req, res, next) {
     try {
       const { paymentId } = req.params;
